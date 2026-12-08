@@ -2,7 +2,7 @@
 %bcond_with tests
 
 Name:              valkey
-Version:           8.1.10
+Version:           8.1.12
 Release:           1%{?dist}
 Summary:           A persistent key-value database
 # valkey: BSD-3-Clause
@@ -300,6 +300,9 @@ taskset -c 1 ./runtest --clients 50 --skiptest "Active defrag - AOF loading"
 
 
 %changelog
+* Thu Nov 19 2026 Petr Khartskhaev <pkhartsk@redhat.com> - 8.1.12-1
+- Rebase to 8.1.12 for CVE-2026-130822
+
 * Tue Sep 08 2026 Petr Khartskhaev <pkhartsk@redhat.com> - 8.1.10-1
 - Rebase to 8.1.10 for CVE-2026-56684 CVE-2026-63639 (CVE-2026-66373 in redis)
 
