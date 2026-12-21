@@ -1,0 +1,374 @@
+From 62f1579f606e1497e110194e64287ad7a5a0eadf Mon Sep 17 00:00:00 2001
+From: Petr Khartskhaev <pkhartsk@redhat.com>
+Date: Mon, 23 Nov 2026 14:54:09 +0100
+Subject: [PATCH] Add tls-groups to control TLS named groups
+
+Fix TLS named-group capability handling
+---
+ src/cli_common.c                       |  6 +++
+ src/cli_common.h                       | 10 +++++
+ src/config.c                           |  4 ++
+ src/server.h                           |  1 +
+ src/tls.c                              | 13 ++++++
+ src/tls.h                              | 28 ++++++++++++
+ src/valkey-benchmark.c                 |  9 ++++
+ src/valkey-cli.c                       |  8 ++++
+ tests/integration/valkey-benchmark.tcl | 18 ++++++++
+ tests/unit/introspection.tcl           |  1 +
+ tests/unit/tls.tcl                     | 60 ++++++++++++++++++++++++++
+ valkey.conf                            |  5 +++
+ 12 files changed, 163 insertions(+)
+ create mode 100644 src/tls.h
+
+diff --git a/src/cli_common.c b/src/cli_common.c
+index 02d48aa2f..37450b853 100644
+--- a/src/cli_common.c
++++ b/src/cli_common.c
+@@ -99,6 +99,12 @@ int cliSecureConnection(redisContext *c, cliSSLconfig config, const char **err)
+             *err = "Error while setting cypher suites";
+             goto error;
+         }
++#endif
++#if CLI_TLS_SUPPORTS_GROUPS
++        if (config.groups && !cliSslCtxSetGroupsList(ssl_ctx, config.groups)) {
++            *err = "Error while configuring TLS groups";
++            goto error;
++        }
+ #endif
+     }
+ 
+diff --git a/src/cli_common.h b/src/cli_common.h
+index d073c4fec..4d89b6060 100644
+--- a/src/cli_common.h
++++ b/src/cli_common.h
+@@ -2,8 +2,16 @@
+ #define __CLICOMMON_H
+ 
+ #include <hiredis.h>
++#include "tls.h"
+ #include <sdscompat.h> /* Use hiredis' sds compat header that maps sds calls to their hi_ variants */
+ 
++#if VALKEY_TLS_SUPPORTS_GROUPS
++#define CLI_TLS_SUPPORTS_GROUPS 1
++#define cliSslCtxSetGroupsList(ctx, list) valkeyTlsCtxSetGroupsList((ctx), (list))
++#else
++#define CLI_TLS_SUPPORTS_GROUPS 0
++#endif
++
+ typedef struct cliSSLconfig {
+     /* Requested SNI, or NULL */
+     char *sni;
+@@ -21,6 +29,8 @@ typedef struct cliSSLconfig {
+     char *ciphers;
+     /* Preferred ciphersuites list, or NULL (applies only to TLSv1.3) */
+     char *ciphersuites;
++    /* Preferred TLS named groups list, or NULL */
++    char *groups;
+ } cliSSLconfig;
+ 
+ 
+diff --git a/src/config.c b/src/config.c
+index 980cfeccc..4d7a3b1c9 100644
+--- a/src/config.c
++++ b/src/config.c
+@@ -31,6 +31,7 @@
+ #include "server.h"
+ #include "cluster.h"
+ #include "connection.h"
++#include "tls.h"
+ #include "bio.h"
+ #include "module.h"
+ #include "eval.h"
+@@ -3395,6 +3396,9 @@ standardConfig static_configs[] = {
+     createStringConfig("tls-protocols", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.protocols, NULL, NULL, applyTlsCfg),
+     createStringConfig("tls-ciphers", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.ciphers, NULL, NULL, applyTlsCfg),
+     createStringConfig("tls-ciphersuites", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.ciphersuites, NULL, NULL, applyTlsCfg),
++#if VALKEY_TLS_SUPPORTS_GROUPS
++    createStringConfig("tls-groups", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.groups, NULL, NULL, applyTlsCfg),
++#endif
+ 
+     /* Special configs */
+     createSpecialConfig("dir", NULL, MODIFIABLE_CONFIG | PROTECTED_CONFIG | DENY_LOADING_CONFIG, setConfigDirOption, getConfigDirOption, rewriteConfigDirOption, NULL),
+diff --git a/src/server.h b/src/server.h
+index ea03ff90d..ad41a13b4 100644
+--- a/src/server.h
++++ b/src/server.h
+@@ -1490,6 +1490,7 @@ typedef struct serverTLSContextConfig {
+     char *protocols;
+     char *ciphers;
+     char *ciphersuites;
++    char *groups;
+     int prefer_server_ciphers;
+     int session_caching;
+     int session_cache_size;
+diff --git a/src/tls.c b/src/tls.c
+index 80c3cfa0f..3e8209554 100644
+--- a/src/tls.c
++++ b/src/tls.c
+@@ -30,6 +30,7 @@
+ #define VALKEYMODULE_CORE_MODULE /* A module that's part of the server core, uses server.h too. */
+ 
+ #include "server.h"
++#include "tls.h"
+ #include "connhelpers.h"
+ #include "adlist.h"
+ #include "io_threads.h"
+@@ -312,6 +313,18 @@ static SSL_CTX *createSSLContext(serverTLSContextConfig *ctx_config, int protoco
+     }
+ #endif
+ 
++    if (ctx_config->groups) {
++#if VALKEY_TLS_SUPPORTS_GROUPS
++        if (!valkeyTlsCtxSetGroupsList(ctx, ctx_config->groups)) {
++            serverLog(LL_WARNING, "Failed to configure TLS groups: %s", ctx_config->groups);
++            goto error;
++        }
++#else
++        serverLog(LL_WARNING, "Failed to configure TLS groups: not supported by this build");
++        goto error;
++#endif
++    }
++
+     /* Loading the alternate certificate moved the current certificate to its slot,
+      * and outgoing TLS 1.2 connections pick their client certificate from there.
+      * Leave it on the lowest slot, which is where it sat before dual certificates. */
+diff --git a/src/tls.h b/src/tls.h
+new file mode 100644
+index 000000000..bb45ea7e2
+--- /dev/null
++++ b/src/tls.h
+@@ -0,0 +1,28 @@
++/*
++* Copyright (c) Valkey Contributors
++ * All rights reserved.
++ * SPDX-License-Identifier: BSD-3-Clause
++ */
++
++#ifndef __VALKEY_TLS_H
++#define __VALKEY_TLS_H
++
++#if defined(USE_OPENSSL)
++#include <openssl/ssl.h>
++
++#if defined(TLS_NO_GROUPS)
++#define VALKEY_TLS_SUPPORTS_GROUPS 0
++#elif defined(SSL_CTX_set1_groups_list)
++#define VALKEY_TLS_SUPPORTS_GROUPS 1
++#define valkeyTlsCtxSetGroupsList(ctx, list) SSL_CTX_set1_groups_list((ctx), (list))
++#elif defined(SSL_CTX_set1_curves_list)
++#define VALKEY_TLS_SUPPORTS_GROUPS 1
++#define valkeyTlsCtxSetGroupsList(ctx, list) SSL_CTX_set1_curves_list((ctx), (list))
++#else
++#define VALKEY_TLS_SUPPORTS_GROUPS 0
++#endif
++#else
++#define VALKEY_TLS_SUPPORTS_GROUPS 0
++#endif
++
++#endif /* __VALKEY_TLS_H */
+\ No newline at end of file
+diff --git a/src/valkey-benchmark.c b/src/valkey-benchmark.c
+index 7f2312e72..d8816aebc 100644
+--- a/src/valkey-benchmark.c
++++ b/src/valkey-benchmark.c
+@@ -1478,6 +1478,11 @@ int parseOptions(int argc, char **argv) {
+             if (lastarg) goto invalid;
+             config.sslconfig.ciphersuites = strdup(argv[++i]);
+ #endif
++#if CLI_TLS_SUPPORTS_GROUPS
++        } else if (!strcmp(argv[i], "--tls-groups")) {
++            if (lastarg) goto invalid;
++            config.sslconfig.groups = strdup(argv[++i]);
++#endif
+ #endif
+         } else {
+             /* Assume the user meant to provide an option when the arg starts
+@@ -1514,6 +1519,10 @@ usage:
+         "                    See the ciphers(1ssl) manpage for more information about the syntax of this string,\n"
+         "                    and specifically for TLSv1.3 ciphersuites.\n"
+ #endif
++#if CLI_TLS_SUPPORTS_GROUPS
++        " --tls-groups <list> Sets the list of preferred TLS groups\n"
++        "                    in order of preference from highest to lowest separated by colon (\":\").\n"
++#endif
+ #endif
+         "";
+ 
+diff --git a/src/valkey-cli.c b/src/valkey-cli.c
+index dc3b0177e..c376ff227 100644
+--- a/src/valkey-cli.c
++++ b/src/valkey-cli.c
+@@ -2814,6 +2814,10 @@ static int parseOptions(int argc, char **argv) {
+         } else if (!strcmp(argv[i], "--tls-ciphersuites") && !lastarg) {
+             config.sslconfig.ciphersuites = argv[++i];
+ #endif
++#if CLI_TLS_SUPPORTS_GROUPS
++        } else if (!strcmp(argv[i], "--tls-groups") && !lastarg) {
++            config.sslconfig.groups = argv[++i];
++#endif
+ #endif
+         } else if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--version")) {
+             sds version = cliVersion();
+@@ -2933,6 +2937,10 @@ static void usage(int err) {
+         "                     See the ciphers(1ssl) manpage for more information about the syntax of this string,\n"
+         "                     and specifically for TLSv1.3 ciphersuites.\n"
+ #endif
++#if CLI_TLS_SUPPORTS_GROUPS
++        "  --tls-groups <list> Sets the list of preferred TLS groups\n"
++        "                     in order of preference from highest to lowest separated by colon (\":\").\n"
++#endif
+ #endif
+         "";
+ 
+diff --git a/tests/integration/valkey-benchmark.tcl b/tests/integration/valkey-benchmark.tcl
+index 95156f4bc..78be56782 100644
+--- a/tests/integration/valkey-benchmark.tcl
++++ b/tests/integration/valkey-benchmark.tcl
+@@ -145,6 +145,11 @@ tags {"benchmark network external:skip logreqres:skip"} {
+ 
+         # tls specific tests
+         if {$::tls} {
++            set tls_groups_supported 0
++            if {![catch {exec $::VALKEY_BENCHMARK_BIN --help} help]} {
++                set tls_groups_supported [string match "*--tls-groups*" $help]
++            }
++
+             test {benchmark: specific tls-ciphers} {
+                 set cmd [valkeybenchmark $master_host $master_port "-r 50 -t set -n 1000 --tls-ciphers \"DEFAULT:-AES128-SHA256\""]
+                 common_bench_setup $cmd
+@@ -153,6 +158,19 @@ tags {"benchmark network external:skip logreqres:skip"} {
+                 assert_match  {} [cmdstat get]
+             }
+ 
++            test {benchmark: specific tls-groups} {
++                if {!$tls_groups_supported} {
++                    skip "TLS named groups are not supported by this build"
++                }
++                r flushall
++                r config resetstat
++                set cmd [valkeybenchmark $master_host $master_port "-r 50 -t set -n 1000 --tls-groups prime256v1"]
++                common_bench_setup $cmd
++                assert_match  {*calls=1000,*} [cmdstat set]
++                # assert one of the non benchmarked commands is not present
++                assert_match  {} [cmdstat get]
++            }
++
+             test {benchmark: tls connecting using URI with authentication set,get} {
+                 r config set primaryauth pass
+                 set cmd [valkeybenchmarkuriuserpass $master_host $master_port "default" pass "-c 5 -n 10 -t set,get"]
+diff --git a/tests/unit/introspection.tcl b/tests/unit/introspection.tcl
+index 2470f9fa9..8f73088a4 100644
+--- a/tests/unit/introspection.tcl
++++ b/tests/unit/introspection.tcl
+@@ -729,6 +729,7 @@ start_server {tags {"introspection"}} {
+                 tls-protocols
+                 tls-ciphers
+                 tls-ciphersuites
++                tls-groups
+                 tls-port
+             }
+         }
+diff --git a/tests/unit/tls.tcl b/tests/unit/tls.tcl
+index 065a970aa..dacf42987 100644
+--- a/tests/unit/tls.tcl
++++ b/tests/unit/tls.tcl
+@@ -2,6 +2,11 @@ start_server {tags {"tls"}} {
+     if {$::tls} {
+         package require tls
+ 
++        set ::tls_groups 0
++        if {![catch {exec $::VALKEY_CLI_BIN --help} help]} {
++            set ::tls_groups [string match "*--tls-groups*" $help]
++        }
++
+         proc check_client_stuck {control_client client_port {min_omem 1}} {
+             set clients [$control_client CLIENT LIST]
+             foreach client [split $clients "\n"] {
+@@ -14,6 +19,16 @@ start_server {tags {"tls"}} {
+             return 0
+         }
+ 
++        if {$::tls_groups} {
++            proc tls_valkey_cli {host port groups} {
++                set cmd [valkeycli $host $port [list \
++                    --tls-ciphers ECDHE-RSA-AES128-GCM-SHA256 \
++                    --tls-groups $groups \
++                    PING]]
++                string trim [exec {*}$cmd 2>@1]
++            }
++        }
++
+         test {TLS: Not accepting non-TLS connections on a TLS port} {
+             set s [valkey [srv 0 host] [srv 0 port]]
+             catch {$s PING} e
+@@ -106,6 +121,51 @@ start_server {tags {"tls"}} {
+             r CONFIG SET tls-ciphers "DEFAULT"
+         }
+ 
++        test {TLS: Verify tls-groups validates group names} {
++            if {!$::tls_groups} {
++                skip "TLS named groups are not supported by this build"
++            }
++            assert_equal {OK} [r CONFIG SET tls-groups "prime256v1"]
++
++            catch {r CONFIG SET tls-groups "invalid-group"} e
++            assert_match {*Unable to update TLS configuration*} $e
++
++            r CONFIG SET tls-groups ""
++        }
++
++        test {TLS: Verify tls-groups with a common group} {
++            if {!$::tls_groups} {
++                skip "TLS named groups are not supported by this build"
++            }
++            set ecdhe_ciphers ECDHE-RSA-AES128-GCM-SHA256
++            r CONFIG SET tls-protocols TLSv1.2
++            r CONFIG SET tls-ciphers $ecdhe_ciphers
++            r CONFIG SET tls-groups prime256v1
++
++            assert_equal {PONG} [tls_valkey_cli [srv 0 host] [srv 0 port] prime256v1]
++
++            r CONFIG SET tls-groups ""
++            r CONFIG SET tls-protocols ""
++            r CONFIG SET tls-ciphers DEFAULT
++        }
++
++        test {TLS: Verify tls-groups with disjoint groups} {
++            if {!$::tls_groups} {
++                skip "TLS named groups are not supported by this build"
++            }
++            set ecdhe_ciphers ECDHE-RSA-AES128-GCM-SHA256
++            r CONFIG SET tls-protocols TLSv1.2
++            r CONFIG SET tls-ciphers $ecdhe_ciphers
++            r CONFIG SET tls-groups prime256v1
++
++            assert_equal 1 [catch {tls_valkey_cli [srv 0 host] [srv 0 port] secp384r1} e]
++            assert_no_match {*PONG*} $e
++
++            r CONFIG SET tls-groups ""
++            r CONFIG SET tls-protocols ""
++            r CONFIG SET tls-ciphers DEFAULT
++        }
++
+         test {TLS: Verify tls-cert-file is also used as a client cert if none specified} {
+             set master [srv 0 client]
+             set master_host [srv 0 host]
+diff --git a/valkey.conf b/valkey.conf
+index bcfc13ffb..6908e5e66 100644
+--- a/valkey.conf
++++ b/valkey.conf
+@@ -290,6 +290,11 @@ tcp-keepalive 300
+ #
+ # tls-ciphersuites TLS_CHACHA20_POLY1305_SHA256
+ 
++# Configure TLS group preferences. See the SSL_CTX_set1_groups_list(3ssl)
++# manpage for more information about the syntax of this string.
++#
++# tls-groups prime256v1
++
+ # When choosing a cipher, use the server's preference instead of the client
+ # preference. By default, the server follows the client's preference.
+ #
+-- 
+2.56.1
+

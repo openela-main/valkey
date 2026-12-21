@@ -2,7 +2,7 @@
 %bcond_with tests
 
 Name:              valkey
-Version:           8.1.12
+Version:           8.1.13
 Release:           1%{?dist}
 Summary:           A persistent key-value database
 # valkey: BSD-3-Clause
@@ -33,6 +33,8 @@ Patch5:            0001-backport-dual-certs.patch
 Patch6:            0002-backport-dual-certs.patch
 # 3f9062ed54d56ec0e6b0cfb0037cebbd3726acdc
 Patch7:            0003-backport-dual-certs.patch
+# Backported from https://github.com/valkey-io/valkey/pull/4502
+Patch8:            backport-tls-groups.patch
 
 BuildRequires:     make
 BuildRequires:     gcc
@@ -135,6 +137,7 @@ BuildArch:         noarch
 %patch -P5 -p1
 %patch -P6 -p1
 %patch -P7 -p1
+%patch -P8 -p1
 
 mv deps/lua/COPYRIGHT             COPYRIGHT-lua
 mv deps/jemalloc/COPYING          COPYING-jemalloc
@@ -308,6 +311,12 @@ taskset -c 1 ./runtest --clients 50 --skiptest "Active defrag - AOF loading"
 
 
 %changelog
+* Wed Dec 09 2026 Petr Khartskhaev <pkhartsk@redhat.com> - 8.1.13-1
+- Rebase to 8.1.13 for CVE-2026-125939, CVE-2026-125941, CVE-2026-125944, CVE-2026-125945
+
+* Tue Nov 24 2026 Petr Khartskhaev <pkhartsk@redhat.com> - 8.1.12-2
+- Backport settings to control TLS named groups
+
 * Thu Nov 19 2026 Petr Khartskhaev <pkhartsk@redhat.com> - 8.1.12-1
 - Rebase to 8.1.12 for CVE-2026-130822
 
